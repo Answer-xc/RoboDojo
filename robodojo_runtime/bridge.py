@@ -866,6 +866,112 @@ def _format_slot_error(exc: BaseException) -> str:
     return text if name in text else f"{name}: {text}"
 
 
+def _validate_batch_actions(actions, num_envs: int, action_dims: tuple[int, ...]) -> np.ndarray:
+    """Validate (N, H, A) vectors or four joint-key arrays."""
+    if isinstance(actions, dict):
+        parts = [np.asarray(actions[key]) for key in JOINT_KEYS]
+        for part, width in zip(parts, action_dims):
+            if part.ndim != 3 or part.shape[2] != width:
+                raise ValueError("dictionary actions require (N,H,joint width)")
+        actions = np.concatenate(parts, axis=-1)
+    actions = np.asarray(actions)
+    if (
+        actions.ndim != 3
+        or actions.shape[0] != num_envs
+        or actions.shape[1] < 1
+        or actions.shape[2] != sum(action_dims)
+    ):
+        raise ValueError("actions must have shape (N, positive H, sum(action_dims))")
+    if not np.isfinite(actions).all():
+        raise ValueError("actions must be finite")
+    return actions
+
+
+class CohortEnv:
+    """Own one RoboDojo Isaac Sim cohort of ``num_envs`` vectorized slots.
+
+    Constructed directly on the caller's main thread when ``in_process=True``
+    (for example inside a dedicated synchronous Ray actor), or in a spawned
+    child process when ``in_process=False``. All slots in the cohort step and
+    reset together with no cross-cohort synchronization.
+    """
+
+    def __init__(
+        self,
+        task_config: dict,
+        num_envs: int,
+        env_seeds: list[int] | None = None,
+        *,
+        in_process: bool = True,
+    ):
+        if num_envs <= 0:
+            raise ValueError(f"num_envs must be positive, got {num_envs}")
+        if env_seeds is not None and len(env_seeds) != num_envs:
+            raise ValueError("env_seeds must contain one seed per cohort slot")
+        self.num_envs = int(num_envs)
+        self.env_seeds = list(env_seeds) if env_seeds is not None else [0] * self.num_envs
+        self.action_dims = tuple(task_config.get("action_dims", DEFAULT_ACTION_DIMS))
+        self._in_process = bool(in_process)
+        self._closed = False
+        config = dict(task_config)
+        self._backend: NativeEnv | _RemoteEnv = (
+            NativeEnv(config, num_envs=self.num_envs)
+            if self._in_process
+            else _RemoteEnv(config, num_envs=self.num_envs)
+        )
+
+    def _call(self, method: str, *args):
+        if isinstance(self._backend, _RemoteEnv):
+            return self._backend.call(method, *args)
+        return getattr(self._backend, method)(*args)
+
+    def _resolve_seeds(self, env_seeds: list[int] | None) -> list[int]:
+        seeds = self.env_seeds if env_seeds is None else list(env_seeds)
+        if len(seeds) != self.num_envs:
+            raise ValueError(f"Expected {self.num_envs} seeds for cohort reset, got {len(seeds)}")
+        return seeds
+
+    def reset(self, env_seeds: list[int] | None = None) -> None:
+        """Reset every slot in this cohort synchronously."""
+        seeds = self._resolve_seeds(env_seeds)
+        self._call("reset_batch", seeds)
+        self.env_seeds = seeds
+
+    def reset_and_get_obs(self, env_seeds: list[int] | None = None) -> list[dict]:
+        """Reset every slot in this cohort and return initial observations."""
+        seeds = self._resolve_seeds(env_seeds)
+        obs = self._call("reset_and_get_obs_batch", seeds)
+        self.env_seeds = seeds
+        return list(obs)
+
+    def get_obs(self) -> list[dict]:
+        """Return observations for every slot in this cohort."""
+        return list(self._call("get_obs_batch"))
+
+    def step(self, actions) -> tuple:
+        """Execute (M, H, A) vectors or four joint-key arrays without auto-reset."""
+        validated = _validate_batch_actions(actions, self.num_envs, self.action_dims)
+        obs, rewards, terminated, truncated, infos = self._call("step_batch", validated)
+        return (
+            list(obs),
+            np.asarray(rewards, dtype=np.float32),
+            np.asarray(terminated, dtype=bool),
+            np.asarray(truncated, dtype=bool),
+            list(infos),
+        )
+
+    def check_seeds(self, seeds: list[int]) -> list[bool]:
+        """Validate seeds against the native layout inventory."""
+        return self._call("check_seeds", seeds)
+
+    def close(self, clear_cache: bool = True) -> None:
+        """Release simulator resources once; repeated calls are harmless."""
+        if self._closed:
+            return
+        self._closed = True
+        self._backend.close(clear_cache)
+
+
 class VectorEnv:
     """RLinf bridge with isolated slots and globally indexed reset seeds.
 
@@ -1063,22 +1169,7 @@ class VectorEnv:
 
     def step(self, actions) -> tuple:
         """Execute (N,H,A) vectors or four joint-key arrays, without auto-reset."""
-        if isinstance(actions, dict):
-            parts = [np.asarray(actions[key]) for key in JOINT_KEYS]
-            for part, width in zip(parts, self.action_dims):
-                if part.ndim != 3 or part.shape[2] != width:
-                    raise ValueError("dictionary actions require (N,H,joint width)")
-            actions = np.concatenate(parts, axis=-1)
-        actions = np.asarray(actions)
-        if (
-            actions.ndim != 3
-            or actions.shape[0] != self.n_envs
-            or actions.shape[1] < 1
-            or actions.shape[2] != sum(self.action_dims)
-        ):
-            raise ValueError("actions must have shape (N, positive H, sum(action_dims))")
-        if not np.isfinite(actions).all():
-            raise ValueError("actions must be finite")
+        actions = _validate_batch_actions(actions, self.n_envs, self.action_dims)
         if not self._use_cohort_api:
             results = self._call_many([(i, "step", (actions[i],)) for i in range(self.n_envs)])
             obs, rewards, terminated, truncated, infos = zip(*results)

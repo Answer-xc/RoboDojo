@@ -856,3 +856,70 @@ def test_single_cohort_uses_remote_worker_and_headless_kit_flags(monkeypatch, tm
         "--/rtx-transient/resourcemanager/memoryBudget=0.04",
     ):
         assert flag in captured["kit_args"]
+
+
+def test_cohort_env_in_process_and_remote_contract(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules,
+        "src.collect_client.collect_env",
+        SimpleNamespace(_expand_control_info=lambda env, ctrl, idx: [ctrl]),
+    )
+    closed = []
+
+    native_cls = bridge.NativeEnv
+
+    def _make_fake_native(cfg, *, num_envs=1):
+        del cfg
+        native = object.__new__(native_cls)
+        native.env, _, _ = _cohort_native_scene(num_envs)
+        native.task_config = {"include_vision_dict": False}
+        native.action_dims = (6, 6, 1, 1)
+        native.random = False
+        native.num_envs = num_envs
+        native._terminated_batch = [False] * num_envs
+        native._truncated_batch = [False] * num_envs
+        native._last_obs_batch = [None] * num_envs
+        native.check_seeds = lambda seeds: [s >= 0 for s in seeds]
+        native.close = lambda clear_cache=True: closed.append(("native", clear_cache))
+        return native
+
+    monkeypatch.setattr(bridge, "NativeEnv", _make_fake_native)
+
+    cohort = bridge.CohortEnv({"task_name": "pick"}, num_envs=4, env_seeds=[1, 2, 3, 4])
+    obs = cohort.reset_and_get_obs([10, 11, 12, 13])
+    assert len(obs) == 4
+    assert cohort.env_seeds == [10, 11, 12, 13]
+    assert cohort.check_seeds([0, -1]) == [True, False]
+
+    obs, rewards, term, trunc, infos = cohort.step(np.zeros((4, 2, 14)))
+    assert len(obs) == len(infos) == 4
+    assert rewards.shape == term.shape == trunc.shape == (4,)
+    assert term.tolist() == [True, False, False, False]
+
+    with pytest.raises(ValueError, match="Expected 4 seeds"):
+        cohort.reset([1, 2])
+    with pytest.raises(ValueError, match="actions must have shape"):
+        cohort.step(np.zeros((3, 2, 14)))
+
+    cohort.close(False)
+    cohort.close(True)  # idempotent
+    assert closed == [("native", False)]
+
+    class FakeRemote:
+        def __init__(self, cfg, *, wait=True, num_envs=1):
+            del wait
+            self.native = _make_fake_native(cfg, num_envs=num_envs)
+
+        def call(self, method, *args):
+            return getattr(self.native, method)(*args)
+
+        def close(self, clear_cache):
+            closed.append(("remote", clear_cache))
+
+    monkeypatch.setattr(bridge, "_RemoteEnv", FakeRemote)
+    remote_cohort = bridge.CohortEnv(
+        {"task_name": "pick"}, num_envs=2, env_seeds=[5, 6], in_process=False
+    )
+    assert len(remote_cohort.reset_and_get_obs()) == 2
+    remote_cohort.close(True)
+    assert closed[-1] == ("remote", True)
